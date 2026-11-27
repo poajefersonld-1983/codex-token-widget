@@ -1,0 +1,28 @@
+﻿$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot
+& node (Join-Path $PSScriptRoot 'check_public_tree.cjs') $root
+if ($LASTEXITCODE -ne 0) { throw 'Verificação de publicação falhou.' }
+
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$files = @('README.md', 'install.txt', 'monitor.txt', 'backend.txt', 'backend.test.txt',
+    'google-quota-hook.txt', 'assets/codex.png', 'assets/google.png')
+$dist = Join-Path $root 'dist'
+New-Item -ItemType Directory -Path $dist -Force | Out-Null
+$target = Join-Path $dist 'Codex-Token-Monitor-Windows.zip'
+$temporary = Join-Path $dist ([IO.Path]::GetRandomFileName())
+$archive = [IO.Compression.ZipFile]::Open($temporary, [IO.Compression.ZipArchiveMode]::Create)
+try {
+    try {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $root 'LICENSE'), 'LICENSE')
+        foreach ($file in $files) {
+            $source = Join-Path (Join-Path $root 'windows') $file
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $source, $file)
+        }
+    } finally {
+        $archive.Dispose()
+    }
+    Move-Item -LiteralPath $temporary -Destination $target -Force
+} finally {
+    if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
+}
+Write-Output ('Pacote público criado: ' + $target)

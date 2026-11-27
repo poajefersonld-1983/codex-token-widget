@@ -8,6 +8,8 @@ const settingsFile = path.join(home, 'widget-settings.json');
 function settings() { try { return JSON.parse(fs.readFileSync(settingsFile, 'utf8')); } catch { return {}; } }
 function save(configured) { fs.writeFileSync(settingsFile, JSON.stringify({configured}), 'utf8'); }
 function executable() {
+  const bundled = path.join(__dirname, 'runtime', 'codex', 'bin', 'codex.exe');
+  if (fs.existsSync(bundled)) return bundled;
   const root = path.join(process.env.APPDATA, 'npm', 'node_modules', '@openai', 'codex');
   for (const arch of ['x64', 'arm64']) {
     const triple = arch === 'x64' ? 'x86_64-pc-windows-msvc' : 'aarch64-pc-windows-msvc';

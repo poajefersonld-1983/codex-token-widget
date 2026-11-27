@@ -1,0 +1,177 @@
+#!/usr/bin/python3
+"""Cache privado compartilhado por widgets, com consultas persistentes ao Codex."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+from runpy import run_path
+import signal
+import subprocess
+import sys
+import time
+
+client = run_path(str(Path(__file__).with_name("codex_client.txt")))
+CodexClient = client["CodexClient"]
+RpcError = client["RpcError"]
+number = client["number"]
+quota_rows = client["quota_rows"]
+
+INTERVAL = 5
+IDLE_TIMEOUT = 30
+
+
+def state_dir():
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if not base:
+        base = str(Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")))
+    path = Path(base) / "codex-token-widget"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
+    return path
+
+
+def read_json(path):
+    try:
+        result = json.loads(path.read_text())
+        return result if isinstance(result, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def atomic_write(path, value):
+    temp = path.with_suffix(".tmp")
+    with temp.open("w") as stream:
+        os.chmod(temp, 0o600)
+        json.dump(value, stream, ensure_ascii=False)
+    temp.replace(path)
+
+
+def merge_snapshot(previous, snapshot, now):
+    result = dict(previous)
+    result.update({"sampled_at": now, "loading": False, "plan": snapshot["account"].get("planType") or "não informado",
+                   "errors": snapshot["errors"]})
+    if "limits" in snapshot:
+        limits = snapshot["limits"]
+        result["quotas"] = quota_rows(limits)
+        bucket = limits.get("rateLimits") or {}
+        credits = bucket.get("credits") or {}
+        result["credits"] = "ilimitados" if credits.get("unlimited") else credits.get("balance", "não informado")
+        result["limits_checked_at"] = now
+        # As janelas são identificadas pela duração, nunca pela posição no retorno.
+        buckets = limits.get("rateLimitsByLimitId") or {"codex": bucket}
+        selected = buckets.get("codex") or next(iter(buckets.values()), {})
+        result["short_remaining"] = None
+        result["weekly_remaining"] = None
+        result["short_label"] = "5h"
+        for slot in ("primary", "secondary"):
+            window = selected.get(slot) or {}
+            used = window.get("usedPercent")
+            remaining = None if used is None else max(0, min(100, 100 - float(used)))
+            minutes = window.get("windowDurationMins")
+            if minutes == 10080:
+                result["weekly_remaining"] = remaining
+            elif slot == "primary":
+                result["short_remaining"] = remaining
+                result["short_label"] = f"{minutes // 60}h" if minutes and minutes % 60 == 0 else "Uso"
+    if "usage" in snapshot:
+        usage = snapshot["usage"]
+        summary = usage.get("summary") or {}
+        daily = usage.get("dailyUsageBuckets") or []
+        latest = max(daily, key=lambda item: item["startDate"]) if daily else {}
+        result.update({"lifetime_tokens": number(summary.get("lifetimeTokens")),
+                       "daily_tokens": number(latest.get("tokens")),
+                       "daily_date": latest.get("startDate") or "Nenhum dia informado",
+                       "peak_tokens": number(summary.get("peakDailyTokens")),
+                       "usage_checked_at": now})
+    return result
+
+
+def serve(directory):
+    with (directory / "service.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        client = CodexClient()
+        stopped = False
+
+        def stop(*_):
+            nonlocal stopped
+            stopped = True
+            process = client.process
+            if process and process.poll() is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        # Não reutiliza os dados de outra execução/conta no início da conexão.
+        state = {"errors": [], "loading": True}
+        atomic_write(directory / "status.json", state)
+        try:
+            while not stopped:
+                heartbeat = directory / "heartbeat"
+                try:
+                    if time.time() - heartbeat.stat().st_mtime > IDLE_TIMEOUT:
+                        break
+                except FileNotFoundError:
+                    break
+                start = time.monotonic()
+                (directory / "refresh").unlink(missing_ok=True)
+                try:
+                    snapshot = client.snapshot()
+                    state = merge_snapshot(state, snapshot, time.time())
+                except Exception as exc:
+                    # Sem conta válida não exibimos informações da conta anterior.
+                    state = {"sampled_at": time.time(), "errors": [str(exc) if isinstance(exc, RpcError)
+                             else "Falha na conexão com o Codex. Nova tentativa automática."]}
+                    client.close()
+                if not stopped:
+                    atomic_write(directory / "status.json", state)
+                deadline = start + INTERVAL
+                while not stopped and time.monotonic() < deadline:
+                    if (directory / "refresh").exists():
+                        break
+                    time.sleep(max(0, min(0.2, deadline - time.monotonic())))
+        finally:
+            client.close()
+
+
+def read_status(directory, force=False):
+    (directory / "heartbeat").touch(mode=0o600)
+    running = False
+    with (directory / "service.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            running = True
+    if not running:
+        # Um serviço recém iniciado não entrega o cache de um login anterior.
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--serve"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"errors": [], "loading": True}
+    if force:
+        (directory / "refresh").touch(mode=0o600)
+    return read_json(directory / "status.json") or {"errors": [], "loading": True}
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serve", action="store_true")
+    parser.add_argument("--read", action="store_true")
+    parser.add_argument("--refresh", action="store_true")
+    args = parser.parse_args()
+    directory = state_dir()
+    if args.serve:
+        serve(directory)
+    else:
+        print(json.dumps(read_status(directory, args.refresh), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

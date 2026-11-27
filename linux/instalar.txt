@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PAUSE=true
+ADD_PANEL=true
+CHECK_ONLY=false
+
+for option in "$@"; do
+    case "$option" in
+        --no-pause) PAUSE=false ;;
+        --no-panel) ADD_PANEL=false ;;
+        --check-only) CHECK_ONLY=true; PAUSE=false ;;
+        *) printf 'Opção desconhecida: %s\n' "$option" >&2; exit 2 ;;
+    esac
+done
+
+finish() {
+    local result=$?
+    trap - EXIT
+    if (( result != 0 )); then
+        printf '\nA instalação não foi concluída. Veja a mensagem acima.\n' >&2
+    fi
+    if [[ "$PAUSE" == true && -t 0 ]]; then
+        read -r -p 'Pressione Enter para fechar o terminal… ' || true
+    fi
+    exit "$result"
+}
+trap finish EXIT
+
+printf '\nMonitor unificado de tokens (Codex + Antigravity + Claude) — instalador para KDE Plasma 6\n\n'
+if (( EUID == 0 )); then
+    printf 'Execute como seu usuário normal, sem sudo. O instalador só solicita sudo para dependências ausentes.\n' >&2
+    exit 1
+fi
+
+if ! command -v plasmashell >/dev/null; then
+    printf 'Este widget precisa de KDE Plasma 6. Abra o instalador em uma sessão do KDE.\n' >&2
+    exit 1
+fi
+
+PLASMA_VERSION="$(plasmashell --version 2>/dev/null || echo "")"
+PLASMA_VERSION="${PLASMA_VERSION##* }"
+if [[ ! "$PLASMA_VERSION" =~ ^([0-9]+)\. ]] || (( BASH_REMATCH[1] < 6 )); then
+    printf 'É necessário Plasma 6 ou posterior. Versão detectada: %s\n' "$PLASMA_VERSION" >&2
+    exit 1
+fi
+
+if [[ ! -f "$SCRIPT_DIR/package/metadata.json" ]]; then
+    printf 'Pacote incompleto. Copie ou extraia a pasta inteira antes de instalar.\n' >&2
+    exit 1
+fi
+
+missing=()
+command -v python3 >/dev/null || missing+=(python3)
+command -v kpackagetool6 >/dev/null || missing+=(kf6-kpackage)
+command -v gdbus >/dev/null || missing+=(glib2)
+
+if command -v rpm >/dev/null; then
+    rpm -q plasma5support >/dev/null 2>&1 || missing+=(plasma5support)
+elif [[ ! -f /usr/lib64/qt6/qml/org/kde/plasma/plasma5support/qmldir && ! -f /usr/lib/x86_64-linux-gnu/qt6/qml/org/kde/plasma/plasma5support/qmldir ]]; then
+    printf 'Instale Plasma5Support pelo gerenciador de pacotes da distribuição.\n' >&2
+    exit 1
+fi
+
+if (( ${#missing[@]} )); then
+    if [[ "$CHECK_ONLY" == true ]]; then
+        printf 'Dependências ausentes: %s\n' "${missing[*]}"
+        exit 1
+    fi
+    if ! command -v dnf >/dev/null; then
+        printf 'Instale as dependências pelo gerenciador da distribuição: %s\n' "${missing[*]}" >&2
+        exit 1
+    fi
+    printf 'Instalando dependências do Fedora: %s\n' "${missing[*]}"
+    sudo dnf install -y "${missing[@]}"
+fi
+
+if [[ "$CHECK_ONLY" == true ]]; then
+    printf 'Plasma %s e dependências disponíveis.\n' "$PLASMA_VERSION"
+    exit 0
+fi
+
+printf '\nInstalando o widget na sua conta de usuário…\n'
+if kpackagetool6 --type Plasma/Applet --show local.gemini.tokenmonitor >/dev/null 2>&1; then
+    kpackagetool6 --type Plasma/Applet --upgrade "$SCRIPT_DIR/package"
+else
+    kpackagetool6 --type Plasma/Applet --install "$SCRIPT_DIR/package"
+fi
+
+if [[ "$ADD_PANEL" == true ]]; then
+    printf '\nAdicionando o widget ao painel…\n'
+    python3 "$SCRIPT_DIR/adicionar_painel.txt" || printf 'Use "Adicionar widgets" e procure "Monitor de tokens (Codex + Antigravity + Claude)" para adicioná-lo manualmente.\n'
+fi
+
+printf '\nPronto! Monitor unificado de tokens instalado com sucesso.\n'
+printf 'Na aba Antigravity, o painel mostra a cota Gemini de 5 horas e semanal. Clique para ver as datas de renovação.\n'
+printf 'A cota do Antigravity é consultada a cada 60 segundos com o aplicativo aberto e autenticado.\n'

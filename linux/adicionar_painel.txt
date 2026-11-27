@@ -1,0 +1,61 @@
+#!/usr/bin/python3
+"""Adiciona o widget Gemini Token Monitor ao painel do Plasma, com backup."""
+from datetime import datetime
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def main():
+    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "plasma-org.kde.plasma.desktop-appletsrc"
+    backup = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "gemini-token-widget"
+    if config.exists():
+        backup.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target = backup / ("panel-before-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".ini")
+        try:
+            shutil.copy2(config, target)
+            target.chmod(0o600)
+        except OSError:
+            pass
+
+    script = '''
+        var id = "local.gemini.tokenmonitor";
+        if (!knownWidgetTypes.includes(id)) {
+            throw new Error("O Plasma ainda não reconheceu o widget local.gemini.tokenmonitor. Adicione-o pela lista de widgets.");
+        }
+        var list = panels();
+        var panel = list.find(function(p) { return p.location === "bottom" && p.screen === 0; })
+            || list.find(function(p) { return p.screen === 0; }) || list[0];
+        if (!panel) {
+            throw new Error("Nenhum painel existente.");
+        }
+        var widgets = panel.widgets(id);
+        if (widgets.length) {
+            print("Monitor de tokens Gemini já está no painel; nenhuma duplicata criada.");
+        } else {
+            var clock = panel.widgets("org.kde.plasma.digitalclock")[0];
+            var index = clock ? clock.index : panel.widgets().length;
+            var widget = panel.addWidget(id);
+            widget.index = index;
+            print("Monitor de tokens Gemini adicionado ao painel.");
+        }
+    '''
+    try:
+        result = subprocess.run([
+            "gdbus", "call", "--session", "--dest", "org.kde.plasmashell",
+            "--object-path", "/PlasmaShell", "--method", "org.kde.PlasmaShell.evaluateScript", script,
+        ], capture_output=True, text=True, timeout=15, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("Não foi possível adicionar automaticamente ao painel: " + str(exc), file=sys.stderr)
+        return 1
+    if "Error:" in result.stdout:
+        print(result.stdout, file=sys.stderr)
+        return 1
+    print(result.stdout.strip())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

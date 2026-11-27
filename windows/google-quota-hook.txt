@@ -1,0 +1,37 @@
+const fs = require('node:fs');
+const path = require('node:path');
+
+try {
+  const snapshot = JSON.parse(fs.readFileSync(0, 'utf8').replace(/^\uFEFF/, ''));
+  if (snapshot.product !== 'antigravity') process.exit(0);
+
+  const buckets = [];
+  for (const [id, quota] of Object.entries(snapshot.quota ?? {})) {
+    if (!/^gemini(?:[-_]|$)/i.test(id) || !quota || quota.disabled) continue;
+    const fraction = quota.remaining_fraction;
+    const amount = quota.remaining_amount;
+    const validFraction = Number.isFinite(fraction) && fraction >= 0 && fraction <= 1;
+    if (!validFraction && !(Number.isFinite(amount) && amount >= 0)) continue;
+    buckets.push({
+      id,
+      fraction: validFraction ? fraction : null,
+      amount: Number.isFinite(amount) && amount >= 0 ? amount : null,
+      reset: typeof quota.reset_time === 'string' ? quota.reset_time : null,
+    });
+  }
+
+  if (buckets.length === 0) process.exit(0);
+
+  const directory = path.join(process.env.LOCALAPPDATA, 'CodexTokenMonitor');
+  const target = path.join(directory, 'antigravity-quota.json');
+  const temporary = `${target}.${process.pid}.tmp`;
+  fs.mkdirSync(directory, { recursive: true });
+  try {
+    fs.writeFileSync(temporary, JSON.stringify({ capturedAt: new Date().toISOString(), buckets }));
+    fs.renameSync(temporary, target);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+} catch {
+  // An unavailable snapshot must not disrupt the CLI status line.
+}

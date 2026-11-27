@@ -1,6 +1,6 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {metrics, environment, openBrowser} = require('./backend.cjs');
+const {metrics, environment, openBrowser} = require('./backend.txt');
 const {EventEmitter} = require('node:events');
 test('browser launch uses HTTPS association without embedding OAuth URL in shell code', async () => {
   const url = 'https://auth.openai.com/authorize?state=synthetic&client_id=example';

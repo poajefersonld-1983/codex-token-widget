@@ -1,0 +1,107 @@
+#!/usr/bin/python3
+"""Cache privado e atualizador para o widget de monitor de tokens Google/Gemini."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+from runpy import run_path
+import time
+
+get_gemini_snapshot = run_path(str(Path(__file__).with_name("gemini_client.txt")))["get_gemini_snapshot"]
+
+CACHE_TTL = 4  # segundos para considerar o cache fresco
+
+
+def state_dir():
+    candidates = [
+        os.environ.get("XDG_RUNTIME_DIR"),
+        os.environ.get("XDG_STATE_HOME"),
+        str(Path.home() / ".local/state"),
+        str(Path.home() / ".cache"),
+        "/tmp"
+    ]
+    for c in candidates:
+        if not c:
+            continue
+        try:
+            path = Path(c) / "gemini-token-widget"
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Test write
+            test_file = path / ".test_write"
+            test_file.write_text("ok")
+            test_file.unlink(missing_ok=True)
+            return path
+        except OSError:
+            continue
+
+    path = Path("/tmp/gemini-token-widget")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def read_json(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def atomic_write(path, value):
+    temp = path.with_suffix(".tmp")
+    try:
+        with temp.open("w", encoding="utf-8") as stream:
+            try:
+                os.chmod(temp, 0o600)
+            except OSError:
+                pass
+            json.dump(value, stream, ensure_ascii=False)
+        temp.replace(path)
+    except OSError:
+        pass
+
+
+def get_fresh_snapshot(directory, force=False):
+    cache_file = directory / "snapshot.json"
+    lock_file = directory / "backend.lock"
+
+    with lock_file.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
+            # Outro processo está atualizando, retorna o cache existente se houver
+            cached = read_json(cache_file)
+            if "account_quota" in cached:
+                return cached
+            return get_gemini_snapshot()
+
+        try:
+            cached = read_json(cache_file)
+            now = time.time()
+            if not force and "account_quota" in cached and now - cached["sampled_at"] < CACHE_TTL:
+                return cached
+
+            snapshot = get_gemini_snapshot(cached.get("account_quota"), force)
+            atomic_write(cache_file, snapshot)
+            return snapshot
+        finally:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Backend do monitor de tokens Gemini")
+    parser.add_argument("--read", action="store_true", help="Lê o snapshot em JSON")
+    parser.add_argument("--refresh", action="store_true", help="Força a atualização e lê o JSON")
+    args = parser.parse_args()
+
+    directory = state_dir()
+    snapshot = get_fresh_snapshot(directory, force=args.refresh)
+    print(json.dumps(snapshot, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

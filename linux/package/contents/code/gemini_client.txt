@@ -1,0 +1,152 @@
+#!/usr/bin/python3
+"""Cota da conta Antigravity e contagem local de tokens."""
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+from runpy import run_path
+
+quota_snapshot = run_path(str(Path(__file__).with_name("antigravity_quota.txt")))["quota_snapshot"]
+
+
+def fmt_tokens(value):
+    if value is None:
+        return "—"
+    try:
+        return f"{int(value):,}".replace(",", ".")
+    except (ValueError, TypeError):
+        return str(value)
+
+
+def get_gemini_snapshot(previous_quota=None, force=False):
+    now_local = datetime.now().astimezone()
+    gemini_dir = Path(os.environ.get("GEMINI_DIR", Path.home() / ".gemini"))
+
+    configured_model = ""
+    settings_path = gemini_dir / "settings.json"
+    if settings_path.exists():
+        try:
+            settings_data = json.loads(settings_path.read_text(encoding="utf-8"))
+            model_val = settings_data.get("model", {}).get("name")
+            if model_val:
+                configured_model = model_val
+        except Exception:
+            pass
+
+    # Procurar a conversa mais recente no antigravity-cli brain
+    active_model = configured_model
+    input_tokens = None
+    output_tokens = None
+    cached_tokens = None
+    errors = []
+
+    transcripts = []
+    try:
+        transcripts = sorted(
+            gemini_dir.glob("antigravity-cli/brain/**/transcript.jsonl"),
+            key=os.path.getmtime,
+            reverse=True
+        )
+    except Exception as exc:
+        errors.append(f"Erro ao verificar sessões: {exc}")
+
+    if transcripts:
+        latest_transcript = transcripts[0]
+        try:
+            lines = [
+                json.loads(line)
+                for line in latest_transcript.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.strip()
+            ]
+            for entry in reversed(lines):
+                if entry.get("model"):
+                    active_model = entry.get("model")
+                    input_tokens = entry.get("input_tokens") or 0
+                    output_tokens = entry.get("output_tokens") or 0
+                    cached_tokens = entry.get("cache_read_tokens") or 0
+                    break
+        except Exception as exc:
+            errors.append(f"Leitura da sessão recente: {exc}")
+
+    # Calcular tokens acumulados e tokens de hoje
+    today_str = now_local.strftime("%Y-%m-%d")
+    daily_by_date = {}
+
+    for transcript_path in transcripts:
+        try:
+            for line in transcript_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                d = json.loads(line)
+                ts = d.get("created_at")
+                inp = d.get("input_tokens") or 0
+                out = d.get("output_tokens") or 0
+                turn_total = inp + out
+                if ts and turn_total > 0:
+                    try:
+                        dt = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+                        ds = dt.strftime("%Y-%m-%d")
+                        daily_by_date[ds] = daily_by_date.get(ds, 0) + turn_total
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    # Incluir também chats temporários do CLI se existirem
+    try:
+        for tmp_path in gemini_dir.glob("tmp/**/chats/*.jsonl"):
+            try:
+                for line in tmp_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not line.strip():
+                        continue
+                    d = json.loads(line)
+                    tok = d.get("tokens") or {}
+                    tot = tok.get("total") or 0
+                    if tot > 0:
+                        mtime = os.path.getmtime(tmp_path)
+                        ds = datetime.fromtimestamp(mtime).astimezone().strftime("%Y-%m-%d")
+                        daily_by_date[ds] = daily_by_date.get(ds, 0) + tot
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    lifetime_tokens = sum(daily_by_date.values())
+    daily_tokens = daily_by_date.get(today_str, 0)
+    peak_tokens = max(daily_by_date.values()) if daily_by_date else 0
+
+    # Formatar nome legível do modelo
+    model_display = (
+        active_model
+        .replace("gemini-", "Gemini ")
+        .replace("-flash", " Flash")
+        .replace("-high", " (High)")
+        .replace("-lite", " Lite")
+        .replace("-pro", " Pro")
+    )
+
+    quota = quota_snapshot(gemini_dir / "antigravity" / "daemon", previous_quota, force)
+    gemini = next((group for group in quota["groups"] if group["gemini"]), None)
+    windows = {bucket["window"]: bucket for bucket in gemini["quotas"]} if gemini else {}
+
+    now_ts = now_local.timestamp()
+
+    return {
+        "errors": errors,
+        "loading": False,
+        "sampled_at": now_ts,
+        "plan": model_display,
+        "model_id": active_model,
+        "account_quota": quota,
+        "short_remaining": windows.get("5h", {}).get("remaining"),
+        "weekly_remaining": windows.get("weekly", {}).get("remaining"),
+        "weekly_reset": windows.get("weekly", {}).get("reset"),
+        "lifetime_tokens": fmt_tokens(lifetime_tokens),
+        "daily_tokens": fmt_tokens(daily_tokens),
+        "daily_date": now_local.strftime("%d/%m/%Y"),
+        "peak_tokens": fmt_tokens(peak_tokens),
+        "usage_checked_at": now_ts,
+        "session_input": fmt_tokens(input_tokens),
+        "session_output": fmt_tokens(output_tokens),
+        "session_cached": fmt_tokens(cached_tokens),
+    }

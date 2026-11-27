@@ -1,0 +1,29 @@
+MONITOR UNIFICADO DE TOKENS (CODEX + ANTIGRAVITY + CLAUDE) — KDE PLASMA 6
+
+Compatível com Fedora e outras distribuições Linux usando KDE Plasma 6.
+Não funciona no GNOME, Windows ou macOS.
+
+INSTALAÇÃO PORTÁTIL
+
+1. Copie esta pasta inteira para o computador, ou extraia o arquivo compactado.
+2. Abra "Instalar widget.desktop" com dois cliques, ou execute no terminal dentro desta pasta:
+
+       bash instalar.txt
+
+3. O instalador instala/atualiza o widget na sua conta de usuário e adiciona uma instância ao painel do Plasma.
+4. Se faltar alguma dependência no Fedora, o instalador solicitará a senha do sudo para instalá-la via dnf.
+
+Não execute o instalador com sudo. O widget fica instalado apenas para o usuário atual, e o atalho funciona a partir de qualquer pasta.
+
+SOBRE O WIDGET (v3.1.0)
+
+- Abas Codex, Antigravity (Google/Gemini) e Claude no mesmo widget (Codex como aba inicial).
+- Clique no painel para abrir os detalhes de uso, saldo de cotas e horários locais de renovação.
+- Os arquivos distribuídos não contêm credenciais, tokens ou histórico; cada máquina usa a sessão local autenticada.
+
+DESINSTALAÇÃO
+
+- Para remover do painel: use o modo de edição do painel do Plasma.
+- Para desinstalar o pacote:
+
+      kpackagetool6 --type Plasma/Applet --remove local.gemini.tokenmonitor

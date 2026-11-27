@@ -1,0 +1,1114 @@
+﻿param([switch]$SmokeTest, [switch]$ShowPanel)
+$ErrorActionPreference = 'Stop'
+$script:monitorRoot = $PSScriptRoot
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+Add-Type -ReferencedAssemblies @('System.Windows.Forms','System.Drawing',[Windows.Automation.AutomationElement].Assembly.Location,[Windows.Automation.TreeScope].Assembly.Location,[Windows.Rect].Assembly.Location) -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class IconHandle { [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h); }
+public static class MonitorDpi {
+ [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+}
+
+public static class AiIconRenderer {
+  public static string AssetDirectory;
+  static readonly System.Collections.Generic.Dictionary<int, Bitmap> icons = new System.Collections.Generic.Dictionary<int, Bitmap>();
+  public static void DrawAiIcon(Graphics g, int iconType, Rectangle rect) {
+    Bitmap image;
+    if (!icons.TryGetValue(iconType, out image)) {
+      string[] names = { "codex.png", "google.png" };
+      using (var original = Image.FromFile(System.IO.Path.Combine(AssetDirectory, names[iconType]))) {
+        image = new Bitmap(original);
+      }
+      icons[iconType] = image;
+    }
+    float scale = Math.Min((float)rect.Width / image.Width, (float)rect.Height / image.Height);
+    float width = image.Width * scale, height = image.Height * scale;
+    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+    g.DrawImage(image, new RectangleF(rect.X + (rect.Width-width)/2, rect.Y + (rect.Height-height)/2, width, height));
+  }
+}
+public class SmoothTaskbarSegment : Control {
+  private bool hovered;
+  public int IconType = 0;
+  public string SegmentText = "—";
+  public Color AccentColor = Color.FromArgb(74, 222, 128);
+
+  public SmoothTaskbarSegment() {
+    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+    Cursor = Cursors.Hand;
+    TabStop = true;
+    AccessibleRole = AccessibleRole.PushButton;
+  }
+  protected override void OnKeyDown(KeyEventArgs e) {
+    if(e.KeyCode==Keys.Enter || e.KeyCode==Keys.Space) { OnClick(EventArgs.Empty); e.Handled=true; }
+    base.OnKeyDown(e);
+  }
+  protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+  protected override void OnMouseLeave(EventArgs e) { hovered = false; Invalidate(); base.OnMouseLeave(e); }
+  public int MeasurePreferredWidth() {
+    string displayText = (SegmentText ?? "—").Replace(" ", "\u2002");
+    using (var bmp = new Bitmap(1, 1))
+    using (var g = Graphics.FromImage(bmp))
+    using (var format = (StringFormat)StringFormat.GenericTypographic.Clone()) {
+      format.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces;
+      var sz = g.MeasureString(displayText, Font, PointF.Empty, format);
+      return Math.Max(90, 36 + (int)Math.Ceiling(sz.Width) + 10);
+    }
+  }
+  protected override void OnPaint(PaintEventArgs e) {
+    e.Graphics.Clear(BackColor);
+    if (hovered) {
+      e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+      using (var shape = new GraphicsPath())
+      using (var fill = new SolidBrush(BackColor.GetBrightness() > 0.5f ? Color.FromArgb(24, 0, 0, 0) : Color.FromArgb(36, 255, 255, 255))) {
+        int left = 1, top = 2, right = Width - 2, bottom = Height - 3, radius = 8;
+        shape.AddArc(left, top, radius, radius, 180, 90);
+        shape.AddArc(right - radius, top, radius, radius, 270, 90);
+        shape.AddArc(right - radius, bottom - radius, radius, radius, 0, 90);
+        shape.AddArc(left, bottom - radius, radius, radius, 90, 90);
+        shape.CloseFigure();
+        e.Graphics.FillPath(fill, shape);
+      }
+    }
+    int iconSize = 24;
+    int iconY = (Height - iconSize) / 2;
+    AiIconRenderer.DrawAiIcon(e.Graphics, IconType, new Rectangle(5, iconY, iconSize, iconSize));
+    e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+    using (var brush = new SolidBrush(ForeColor))
+    using (var format = (StringFormat)StringFormat.GenericTypographic.Clone()) {
+      format.Alignment = StringAlignment.Near;
+      format.LineAlignment = StringAlignment.Center;
+      format.FormatFlags |= StringFormatFlags.NoWrap;
+      string displayText = (SegmentText ?? "—").Replace(" ", "\u2002");
+      e.Graphics.DrawString(displayText, Font, brush, new RectangleF(36, 0, Width - 38, Height), format);
+    }
+  }
+}
+
+public class AppSelectorStrip : Panel {
+  public AppSelectorStrip() { DoubleBuffered=true; }
+  protected override void OnPaint(PaintEventArgs e) {
+    base.OnPaint(e);
+    e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+    using(var path=AppTabButton.Rounded(new RectangleF(0,0,Width-1,Height-1),14))
+    using(var fill=new SolidBrush(Color.FromArgb(232,237,244))) e.Graphics.FillPath(fill,path);
+  }
+}
+public class AppTabButton : Control {
+  private bool hovered;
+  public int IconType=0;
+  public string TabName="IA";
+  public bool IsActive=false;
+  public Color AccentColor=Color.FromArgb(37,99,235);
+  public static GraphicsPath Rounded(RectangleF r,float radius) {
+    var p=new GraphicsPath(); float d=radius*2;
+    p.AddArc(r.X,r.Y,d,d,180,90); p.AddArc(r.Right-d,r.Y,d,d,270,90);
+    p.AddArc(r.Right-d,r.Bottom-d,d,d,0,90); p.AddArc(r.X,r.Bottom-d,d,d,90,90); p.CloseFigure(); return p;
+  }
+  public AppTabButton() {
+    SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.SupportsTransparentBackColor,true);
+    BackColor=Color.Transparent; Cursor=Cursors.Hand; TabStop=true; AccessibleRole=AccessibleRole.PageTab;
+  }
+  protected override void OnKeyDown(KeyEventArgs e) {
+    if(e.KeyCode==Keys.Enter || e.KeyCode==Keys.Space) { OnClick(EventArgs.Empty); e.Handled=true; }
+    base.OnKeyDown(e);
+  }
+  protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+  protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+  protected override void OnMouseEnter(EventArgs e) { hovered=true; Invalidate(); base.OnMouseEnter(e); }
+  protected override void OnMouseLeave(EventArgs e) { hovered=false; Invalidate(); base.OnMouseLeave(e); }
+  protected override void OnPaint(PaintEventArgs e) {
+    var g=e.Graphics; g.SmoothingMode=SmoothingMode.AntiAlias;
+    if(IsActive || hovered) {
+      if(IsActive) {
+        using(var shadow=Rounded(new RectangleF(2,3,Width-4,Height-4),10))
+        using(var fill=new SolidBrush(Color.FromArgb(24,45,65,95))) g.FillPath(fill,shadow);
+      }
+      using(var shape=Rounded(new RectangleF(1,1,Width-3,Height-4),10)) {
+        using(var fill=new SolidBrush(IsActive ? Color.White : Color.FromArgb(242,245,249))) g.FillPath(fill,shape);
+        if(IsActive) using(var pen=new Pen(Color.FromArgb(90,AccentColor),1)) g.DrawPath(pen,shape);
+      }
+    }
+    int x=13, y=(Height-28)/2-1;
+    if(IconType==0) {
+      using(var badge=Rounded(new RectangleF(x,y,28,28),7))
+      using(var fill=new SolidBrush(Color.FromArgb(24,26,30))) g.FillPath(fill,badge);
+      AiIconRenderer.DrawAiIcon(g,IconType,new Rectangle(x+3,y+3,22,22));
+    } else AiIconRenderer.DrawAiIcon(g,IconType,new Rectangle(x,y,28,28));
+    TextRenderer.DrawText(g,TabName,Font,
+      new Rectangle(x+36,0,Width-x-40,Height-2),IsActive ? Color.FromArgb(24,35,52) : Color.FromArgb(83,97,117),
+      TextFormatFlags.VerticalCenter|TextFormatFlags.Left|TextFormatFlags.SingleLine);
+    if(Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g,new Rectangle(5,5,Width-11,Height-11));
+  }
+}
+
+public class SmoothQuotaBar : Control {
+  public double Percent = -1;
+  public Color FillColor = Color.FromArgb(125, 211, 252);
+  public Color BorderColor = Color.FromArgb(14, 165, 233);
+  public SmoothQuotaBar() {
+    SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+    BackColor = Color.Transparent;
+    TabStop = false;
+  }
+  protected override void OnPaint(PaintEventArgs e) {
+    var g = e.Graphics;
+    g.SmoothingMode = SmoothingMode.AntiAlias;
+    float h = Math.Max(6f, Height - 2f);
+    float y = (Height - h) / 2f;
+    float r = h / 2f;
+    var track = new RectangleF(0.5f, y, Width - 1.5f, h);
+    using (var trackPath = AppTabButton.Rounded(track, r)) {
+      using (var bg = new SolidBrush(Color.FromArgb(229, 234, 242))) g.FillPath(bg, trackPath);
+      using (var pen = new Pen(Color.FromArgb(203, 213, 225), 1f)) g.DrawPath(pen, trackPath);
+    }
+    if (Percent > 0) {
+      double clamped = Math.Max(0.0, Math.Min(100.0, Percent));
+      float fillW = (float)((Width - 1.5f) * clamped / 100.0);
+      if (fillW < h) fillW = h;
+      var fillRect = new RectangleF(0.5f, y, fillW, h);
+      Color fill = clamped <= 15 ? Color.FromArgb(252, 165, 165) : (clamped <= 30 ? Color.FromArgb(253, 186, 116) : FillColor);
+      Color border = clamped <= 15 ? Color.FromArgb(239, 68, 68) : (clamped <= 30 ? Color.FromArgb(249, 115, 22) : BorderColor);
+      using (var fillPath = AppTabButton.Rounded(fillRect, r)) {
+        using (var brush = new SolidBrush(fill)) g.FillPath(brush, fillPath);
+        using (var pen = new Pen(border, 1.1f)) g.DrawPath(pen, fillPath);
+      }
+    }
+  }
+}
+
+public class HeadlessPty : IDisposable {
+  [StructLayout(LayoutKind.Sequential)] struct COORD { public short X, Y; }
+  [StructLayout(LayoutKind.Sequential)] struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public bool bInheritHandle; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct STARTUPINFO {
+    public int cb; public string lpReserved, lpDesktop, lpTitle;
+    public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+    public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+  }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct STARTUPINFOEX { public STARTUPINFO StartupInfo; public IntPtr lpAttributeList; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+
+  [StructLayout(LayoutKind.Sequential)]
+  struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+    public uint LimitFlags;
+    public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+    public uint ActiveProcessLimit;
+    public UIntPtr Affinity;
+    public uint PriorityClass, SchedulingClass;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct IO_COUNTERS { public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+    public IO_COUNTERS IoInfo;
+    public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+  }
+
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool CreatePipe(out IntPtr hRead, out IntPtr hWrite, ref SECURITY_ATTRIBUTES sa, int size);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern int CreatePseudoConsole(COORD size, IntPtr hInput, IntPtr hOutput, uint flags, out IntPtr hPC);
+  [DllImport("kernel32.dll")] static extern void ClosePseudoConsole(IntPtr hPC);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool CreateProcess(string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFOEX si, out PROCESS_INFORMATION pi);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, int cbInfo);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr hThread);
+  [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern IntPtr CreateDesktop(string lpszDesktop, IntPtr lpszDevice, IntPtr pDevmode, uint dwFlags, uint dwDesiredAccess, IntPtr lpsa);
+  [DllImport("user32.dll", SetLastError = true)] static extern bool CloseDesktop(IntPtr hDesktop);
+
+  IntPtr hPC, inR, inW, outR, outW, hJob, hDesk;
+  int disposed;
+  public System.Diagnostics.Process Proc { get; private set; }
+
+  public static HeadlessPty Start(string exePath) {
+    var pty = new HeadlessPty();
+    pty.hDesk = CreateDesktop("CodexTokenMonitorHidden", IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
+    pty.hJob = CreateJobObject(IntPtr.Zero, null);
+    if (pty.hJob != IntPtr.Zero) {
+      var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+      info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+      SetInformationJobObject(pty.hJob, 9, ref info, Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)));
+    }
+    var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = false };
+    if (!CreatePipe(out pty.inR, out pty.inW, ref sa, 0) || !CreatePipe(out pty.outR, out pty.outW, ref sa, 0))
+      throw new Exception("CreatePipe failed");
+    var size = new COORD { X = 120, Y = 30 };
+    if (CreatePseudoConsole(size, pty.inR, pty.outW, 0, out pty.hPC) != 0)
+      throw new Exception("CreatePseudoConsole failed");
+    var outReadHandle = pty.outR;
+    pty.outR = IntPtr.Zero; // Owned by the reader SafeFileHandle below
+    System.Threading.ThreadPool.QueueUserWorkItem(_ => {
+      try {
+        using (var fs = new System.IO.FileStream(new Microsoft.Win32.SafeHandles.SafeFileHandle(outReadHandle, true), System.IO.FileAccess.Read)) {
+          byte[] buf = new byte[4096];
+          while (fs.Read(buf, 0, buf.Length) > 0) { }
+        }
+      } catch { }
+    });
+    IntPtr attrSize = IntPtr.Zero;
+    InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
+    IntPtr attrList = Marshal.AllocHGlobal(attrSize);
+    try {
+      InitializeProcThreadAttributeList(attrList, 1, 0, ref attrSize);
+      UpdateProcThreadAttribute(attrList, 0, (IntPtr)0x00020016, pty.hPC, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero);
+      var si = new STARTUPINFOEX();
+      si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+      si.StartupInfo.dwFlags = 1;
+      si.StartupInfo.wShowWindow = 0;
+      if (pty.hDesk != IntPtr.Zero) si.StartupInfo.lpDesktop = "CodexTokenMonitorHidden";
+      si.lpAttributeList = attrList;
+      PROCESS_INFORMATION pi;
+      if (!CreateProcess(exePath, "\"" + exePath + "\"", IntPtr.Zero, IntPtr.Zero, false, 0x00080000 | 0x08000000 | 0x00000004, IntPtr.Zero, null, ref si, out pi))
+        throw new Exception("CreateProcess failed");
+      if (pty.hJob != IntPtr.Zero) AssignProcessToJobObject(pty.hJob, pi.hProcess);
+      ResumeThread(pi.hThread);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      pty.Proc = System.Diagnostics.Process.GetProcessById(pi.dwProcessId);
+    } finally {
+      DeleteProcThreadAttributeList(attrList);
+      Marshal.FreeHGlobal(attrList);
+    }
+    return pty;
+  }
+
+  public void Dispose() {
+    if (System.Threading.Interlocked.Exchange(ref disposed, 1) != 0) return;
+    IntPtr job = hJob; hJob = IntPtr.Zero;
+    IntPtr pc = hPC; hPC = IntPtr.Zero;
+    IntPtr hInR = inR; inR = IntPtr.Zero;
+    IntPtr hInW = inW; inW = IntPtr.Zero;
+    IntPtr hOutW = outW; outW = IntPtr.Zero;
+    IntPtr desk = hDesk; hDesk = IntPtr.Zero;
+    var proc = Proc; Proc = null;
+    System.Threading.ThreadPool.QueueUserWorkItem(_ => {
+      try {
+        if (job != IntPtr.Zero) { TerminateJobObject(job, 0); CloseHandle(job); }
+        else if (proc != null && !proc.HasExited) {
+          var tk = new System.Diagnostics.ProcessStartInfo { FileName = Environment.ExpandEnvironmentVariables(@"%SystemRoot%\System32\taskkill.exe"), Arguments = "/PID " + proc.Id + " /T /F", UseShellExecute = false, CreateNoWindow = true };
+          var p = System.Diagnostics.Process.Start(tk); if (p != null) { p.WaitForExit(3000); p.Dispose(); }
+        }
+      } catch { }
+      try { if (proc != null) proc.Dispose(); } catch { }
+      try { if (pc != IntPtr.Zero) ClosePseudoConsole(pc); } catch { }
+      try { if (hOutW != IntPtr.Zero) CloseHandle(hOutW); } catch { }
+      try { if (hInR != IntPtr.Zero) CloseHandle(hInR); } catch { }
+      try { if (hInW != IntPtr.Zero) CloseHandle(hInW); } catch { }
+      try { if (desk != IntPtr.Zero) CloseDesktop(desk); } catch { }
+    });
+  }
+}
+
+public class TaskbarText : Form {
+ [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; }
+ const uint GW_HWNDPREV=3;
+ const int GWL_EXSTYLE=-20;
+ const int WS_EX_TRANSPARENT=0x20;
+ const int WS_EX_TOOLWINDOW=0x80;
+ const int DWMWA_CLOAKED=14;
+ delegate bool EnumWindowsProc(IntPtr hwnd,IntPtr lParam);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls,string title);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
+ [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd,out RECT rect);
+ [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+ [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+ [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd,uint cmd);
+ [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hwnd,int index);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd,StringBuilder sb,int max);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd,StringBuilder sb,int max);
+ [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc proc,IntPtr lParam);
+ [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value,int size);
+ [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
+ bool IsIgnoredWindow(IntPtr w,IntPtr bar,bool ignoreToolWindow) {
+   if(w==IntPtr.Zero || w==Handle || w==bar) return true;
+   if(!IsWindowVisible(w) || IsIconic(w)) return true;
+   int cloaked=0;
+   if(DwmGetWindowAttribute(w,DWMWA_CLOAKED,out cloaked,sizeof(int))==0 && cloaked!=0) return true;
+   int ex=GetWindowLong(w,GWL_EXSTYLE);
+   if((ex & WS_EX_TRANSPARENT)!=0) return true;
+   if(ignoreToolWindow && (ex & WS_EX_TOOLWINDOW)!=0) return true;
+   var clsBuf=new StringBuilder(64);
+   GetClassName(w,clsBuf,clsBuf.Capacity);
+   string cls=clsBuf.ToString();
+   if(cls=="Progman" || cls=="WorkerW" || cls=="Shell_TrayWnd" || cls=="Shell_SecondaryTrayWnd" ||
+      cls=="EdgeUiInputTopWndClass" || cls=="DummyDwmListenerWindow" || cls=="tooltips_class32") return true;
+   var txtBuf=new StringBuilder(64);
+   GetWindowText(w,txtBuf,txtBuf.Capacity);
+   string title=txtBuf.ToString();
+   if(title=="AI Token Monitor" || title=="Monitor Solar Taskbar" || title=="Monitor Ar Midea Taskbar") return true;
+   return false;
+ }
+ bool IsTaskbarCovered(IntPtr bar,Rectangle target,Rectangle screen) {
+   for(IntPtr w=GetWindow(bar,GW_HWNDPREV); w!=IntPtr.Zero; w=GetWindow(w,GW_HWNDPREV)) {
+     if(IsIgnoredWindow(w,bar,false)) continue;
+     RECT r;
+     if(!GetWindowRect(w,out r)) continue;
+     var wr=Rectangle.FromLTRB(r.Left,r.Top,r.Right,r.Bottom);
+     if(wr.Width<20 || wr.Height<20) continue;
+     if(wr.IntersectsWith(target)) return true;
+   }
+   bool covered=false;
+   EnumWindows((w,l)=>{
+     if(IsIgnoredWindow(w,bar,true)) return true;
+     RECT r;
+     if(!GetWindowRect(w,out r)) return true;
+     if(r.Left<=screen.Left+2 && r.Top<=screen.Top+2 && r.Right>=screen.Right-2 && r.Bottom>=screen.Bottom-2) {
+       covered=true;
+       return false;
+     }
+     return true;
+   },IntPtr.Zero);
+   return covered;
+ }
+ IntPtr GetInsertAfterHandle(IntPtr bar) {
+   for(IntPtr w=GetWindow(bar,GW_HWNDPREV); w!=IntPtr.Zero; w=GetWindow(w,GW_HWNDPREV)) {
+     if(w==Handle) continue;
+     var txtBuf=new StringBuilder(64);
+     GetWindowText(w,txtBuf,txtBuf.Capacity);
+     string title=txtBuf.ToString();
+     if(title=="AI Token Monitor" || title=="Monitor Solar Taskbar" || title=="Monitor Ar Midea Taskbar") continue;
+     return w;
+   }
+   return new IntPtr(-1);
+ }
+ DateTime nextAnchorRead=DateTime.MinValue;
+ int gapCenter;
+ int TaskbarGapCenter(IntPtr bar, RECT bounds) {
+   if(DateTime.UtcNow < nextAnchorRead) return gapCenter;
+   nextAnchorRead=DateTime.UtcNow.AddSeconds(3);
+   gapCenter=bounds.Left+(int)Math.Round((bounds.Right-bounds.Left)*0.695);
+   try {
+     var root=System.Windows.Automation.AutomationElement.FromHandle(bar);
+     var items=root.FindAll(System.Windows.Automation.TreeScope.Descendants,System.Windows.Automation.Condition.TrueCondition);
+     double lastIcon=double.NaN,clockLeft=double.NaN;
+     foreach(System.Windows.Automation.AutomationElement item in items) {
+       var p=item.Current; var r=p.BoundingRectangle;
+       if(r.IsEmpty || r.Width<=0) continue;
+       if(p.ClassName=="Taskbar.TaskListButtonAutomationPeer") {
+         if(double.IsNaN(lastIcon) || r.Right>lastIcon) lastIcon=r.Right;
+       }
+       if(p.ClassName=="SystemTray.OmniButton" && (p.Name.StartsWith("Relógio") || p.Name.StartsWith("Clock"))) clockLeft=r.Left;
+     }
+     if(!double.IsNaN(lastIcon) && !double.IsNaN(clockLeft) && clockLeft-lastIcon>Width)
+       gapCenter=(int)Math.Round((lastIcon+clockLeft)/2);
+   } catch { }
+   return gapCenter;
+ }
+ public bool PositionOnTaskbar() {
+   var bar=FindWindow("Shell_SecondaryTrayWnd",null);
+   bool secondary=bar!=IntPtr.Zero;
+   if(!secondary) bar=FindWindow("Shell_TrayWnd",null);
+   RECT b,t;
+   if(bar==IntPtr.Zero || !IsWindowVisible(bar) || !GetWindowRect(bar,out b)) { Hide(); return false; }
+   t=b; t.Left=b.Right-12;
+   if(!secondary) {
+     var tray=FindWindowEx(bar,IntPtr.Zero,"TrayNotifyWnd",null);
+     if(tray==IntPtr.Zero || !GetWindowRect(tray,out t)) { Hide(); return false; }
+   }
+   var screen=Screen.FromHandle(bar).Bounds;
+   int h=b.Bottom-b.Top;
+   if(h<20 || h>120 || b.Top>=screen.Bottom-3 || t.Left-b.Left<Width+20) { Hide(); return false; }
+   int targetCenter=TaskbarGapCenter(bar,b);
+   int x=Math.Max(b.Left+12,Math.Min(targetCenter-Width/2,t.Left-Width-12)),y=b.Top+(h-Height)/2;
+   var targetRect=new Rectangle(x,y,Width,Height);
+   if(IsTaskbarCovered(bar,targetRect,screen)) { if(Visible) Hide(); return true; }
+   try { using(var pixel=new Bitmap(1,1)) {
+     using(var g=Graphics.FromImage(pixel)) g.CopyFromScreen(x,b.Top+2,0,0,new Size(1,1));
+     var sampled=pixel.GetPixel(0,0);
+     if(BackColor!=sampled) BackColor=sampled;
+   } } catch { BackColor=Color.FromArgb(28,28,28); }
+   if(Location.X!=x || Location.Y!=y) Location=new Point(x,y);
+   if(!Visible) Show();
+   SetWindowPos(Handle,new IntPtr(-1),x,y,Width,Height,0x10|0x40);
+   return true;
+ }
+  public int SeparatorX = -1;
+  protected override void OnPaint(PaintEventArgs e) {
+    base.OnPaint(e);
+    if (SeparatorX > 0 && SeparatorX < Width) {
+      Color sepColor = BackColor.GetBrightness() > 0.5f ? Color.FromArgb(48, 0, 0, 0) : Color.FromArgb(56, 255, 255, 255);
+      using (var pen = new Pen(sepColor, 1)) {
+        e.Graphics.DrawLine(pen, SeparatorX, 8, SeparatorX, Height - 9);
+      }
+    }
+  }
+  protected override bool ShowWithoutActivation { get { return true; } }
+ protected override CreateParams CreateParams {
+   get { var p=base.CreateParams; p.ExStyle |= 0x08000000 | 0x80; return p; }
+ }
+ public TaskbarText() {
+   Text="AI Token Monitor"; FormBorderStyle=FormBorderStyle.None;
+   ShowInTaskbar=false; TopMost=true; AutoScaleMode=AutoScaleMode.None;
+   Font=new Font("Segoe UI Variable Text",SystemFonts.MessageBoxFont.SizeInPoints,FontStyle.Regular); ForeColor=Color.FromArgb(74,222,128);
+   ClientSize=new Size(380,36); Cursor=Cursors.Hand;
+ }
+}
+'@
+[AiIconRenderer]::AssetDirectory = Join-Path $script:monitorRoot 'assets'
+[void][MonitorDpi]::SetProcessDpiAwarenessContext([IntPtr](-4))
+if ($SmokeTest) { [System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::ThrowException) }
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$mutex = New-Object Threading.Mutex($false, $(if ($SmokeTest) { 'Local\CodexTokenMonitorSmoke' } else { 'Local\CodexTokenMonitorWindows' }))
+if (-not $mutex.WaitOne(0)) { $mutex.Dispose(); exit }
+$script:job = $null
+$script:lastRefresh = [datetime]::MinValue
+$script:status = $null
+$script:statusGoogle = @{ Summary = 'Cota indisponível'; Lines = @(); UpdatedAt = ''; ShortPct = $null; WeeklyPct = $null; ShortReset = ''; WeeklyReset = '' }
+$script:activeTab = 'codex'
+$script:googleJob = $null
+$script:googleDeadline = [datetime]::MinValue
+$script:googleLastRefresh = [datetime]::MinValue
+$script:googleFileTimeBefore = [datetime]::MinValue
+$script:googleQuotaPath = Join-Path $env:LOCALAPPDATA 'CodexTokenMonitor\antigravity-quota.json'
+$script:agyExe = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
+if (-not (Test-Path -LiteralPath $script:agyExe)) {
+    $cmd = Get-Command agy.exe -ErrorAction SilentlyContinue
+    $script:agyExe = if ($cmd) { $cmd.Source } else { $null }
+}
+
+$node = Join-Path $script:monitorRoot 'runtime\node.exe'
+if (-not (Test-Path -LiteralPath $node)) { $node = (Get-Command node.exe -ErrorAction Stop).Source }
+$backend = Join-Path $script:monitorRoot 'backend.txt'
+
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Monitor de Tokens · IA'
+$form.Size = New-Object Drawing.Size(475, 650)
+$form.StartPosition = 'Manual'
+$form.ShowInTaskbar = $true
+$form.TopMost = $false
+$form.BackColor = [Drawing.Color]::FromArgb(247,249,252)
+$form.ForeColor = [Drawing.Color]::FromArgb(27,39,57)
+$form.Font = New-Object Drawing.Font('Segoe UI', 10)
+$form.FormBorderStyle = 'FixedSingle'
+$form.MaximizeBox = $false
+
+$title = New-Object Windows.Forms.Label
+$title.Text = 'CODEX · USO DA CONTA'
+$title.SetBounds(20,16,425,30)
+$title.Font = New-Object Drawing.Font('Segoe UI', 13, [Drawing.FontStyle]::Bold)
+$form.Controls.Add($title)
+
+$details = New-Object Windows.Forms.TextBox
+$details.Multiline = $true
+$details.ReadOnly = $true
+$details.TabStop = $false
+$details.ScrollBars = 'Vertical'
+$details.BorderStyle = 'None'
+$details.BackColor = $form.BackColor
+$details.ForeColor = $form.ForeColor
+$details.SetBounds(20,194,420,102)
+$details.Text = 'Carregando dados...'
+$form.Controls.Add($details)
+
+function New-LimitRow($parent, $name, $x, $y, $width) {
+    $label = New-Object Windows.Forms.Label
+    $label.SetBounds($x,$y,$width,24)
+    $label.Font = New-Object Drawing.Font('Segoe UI',11,[Drawing.FontStyle]::Bold)
+    $label.Text = $name + ' · —'
+    $parent.Controls.Add($label)
+    $bar = New-Object SmoothQuotaBar
+    $bar.SetBounds($x,($y + 27),$width,11)
+    $parent.Controls.Add($bar)
+    return [pscustomobject]@{Label=$label;Bar=$bar;Name=$name}
+}
+function Update-LimitRow($row, $quota) {
+    $hasValue = $quota -and $null -ne $quota.remaining
+    $value = if ($hasValue) { [Math]::Max(0,[Math]::Min(100,[double]$quota.remaining)) } else { 0 }
+    $row.Label.Text = if ($hasValue) { $row.Name + (' · {0:0}% disponível' -f $value) } else { $row.Name + ' · —' }
+    $row.Bar.Percent = if ($hasValue) { $value } else { -1 }
+    $row.Bar.Invalidate()
+}
+
+$panelShort = New-LimitRow $form '5h' 20 54 420
+$panelWeekly = New-LimitRow $form 'Semana' 20 123 420
+$shortReset = New-Object Windows.Forms.Label
+$shortReset.SetBounds(20,95,420,22)
+$shortReset.ForeColor = [Drawing.Color]::FromArgb(101,116,137)
+$form.Controls.Add($shortReset)
+$weeklyReset = New-Object Windows.Forms.Label
+$weeklyReset.SetBounds(20,164,420,22)
+$weeklyReset.ForeColor = [Drawing.Color]::FromArgb(101,116,137)
+$form.Controls.Add($weeklyReset)
+
+function Button($text, $x, $y, $width) {
+    $b = New-Object Windows.Forms.Button
+    $b.Text = $text
+    $b.SetBounds($x,$y,$width,34)
+    $b.FlatStyle = 'Flat'
+    $b.BackColor = [Drawing.Color]::White
+    $b.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(211,220,231)
+    $b.FlatAppearance.MouseOverBackColor = [Drawing.Color]::FromArgb(233,240,250)
+    $form.Controls.Add($b)
+    return $b
+}
+$refresh = Button 'Atualizar' 20 420 115
+$login = Button 'Entrar com ChatGPT' 145 420 170
+$logout = Button 'Remover credenciais' 20 460 170
+$hide = Button 'Fechar painel' 325 420 120
+
+$tray = New-Object Windows.Forms.NotifyIcon
+$tray.Text = 'Monitor de Tokens'
+
+# Taskbar controls with 2 segregated AI segments (ChatGPT/Codex and Gemini)
+$taskbarText = New-Object TaskbarText
+$segCodex = New-Object SmoothTaskbarSegment
+$segCodex.IconType = 0
+$segCodex.SegmentText = "5H — | 7D —"
+$segCodex.SetBounds(0, 0, 145, 36)
+$segCodex.AccessibleName = "Codex / ChatGPT: Limites 5 horas e 7 dias"
+
+$segGoogle = New-Object SmoothTaskbarSegment
+$segGoogle.IconType = 1
+$segGoogle.SegmentText = 'Cota indisponível'
+$segGoogle.SetBounds(155, 0, 155, 36)
+$segGoogle.AccessibleName = "Google / Gemini: Cota Antigravity"
+
+$taskbarText.Controls.Add($segCodex)
+$taskbarText.Controls.Add($segGoogle)
+
+# Top selector for switching between AIs
+# Content begins below the application selector.
+foreach ($control in $form.Controls) { $control.Top += 80 }
+$topBar = New-Object AppSelectorStrip
+$topBar.SetBounds(16,16,427,64)
+$topBar.BackColor = $form.BackColor
+
+$tabCodex = New-Object AppTabButton
+$tabCodex.IconType = 0
+$tabCodex.TabName = "ChatGPT"
+$tabCodex.IsActive = $true
+$tabCodex.AccessibleName = "ChatGPT / Codex"
+$tabCodex.AccentColor = [Drawing.Color]::FromArgb(16, 163, 127)
+$tabCodex.SetBounds(5,5,206,54)
+
+$tabGoogle = New-Object AppTabButton
+$tabGoogle.IconType = 1
+$tabGoogle.TabName = "Gemini"
+$tabGoogle.IsActive = $false
+$tabGoogle.AccessibleName = "Gemini"
+$tabGoogle.AccentColor = [Drawing.Color]::FromArgb(66, 133, 244)
+$tabGoogle.SetBounds(216,5,206,54)
+
+$topBar.Controls.Add($tabCodex)
+$topBar.Controls.Add($tabGoogle)
+$form.Controls.Add($topBar)
+$script:aiWindowIcons = @(0,1 | ForEach-Object {
+    $bitmap = New-Object Drawing.Bitmap(64,64)
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    [AiIconRenderer]::DrawAiIcon($graphics, $_, (New-Object Drawing.Rectangle(0,0,64,64)))
+    $handle = $bitmap.GetHicon()
+    try { [Drawing.Icon]::FromHandle($handle).Clone() } finally {
+        [void][IconHandle]::DestroyIcon($handle)
+        $graphics.Dispose(); $bitmap.Dispose()
+    }
+})
+
+$appearanceFile = Join-Path $env:LOCALAPPDATA 'CodexTokenMonitor\profile\appearance.json'
+$script:appearanceLoading = $true
+$script:customColor = '#4ADE80'
+$fontSizes = @(9.0,10.8,12.0)
+$fontOptions = @($fontSizes | ForEach-Object { New-Object Drawing.Font('Segoe UI Variable Text',[single]$_,[Drawing.FontStyle]::Regular) })
+$colorNames = @('Verde','Azul','Branco','Amarelo','Laranja','Vermelho','Roxo','Rosa','Ciano','Personalizada')
+$colorValues = @('#4ADE80','#60A5FA','#F5F5F5','#FACC15','#FB923C','#F87171','#C084FC','#F472B6','#22D3EE')
+
+$fontCaption = New-Object Windows.Forms.Label
+$fontCaption.Text = 'Fonte na barra'
+$fontCaption.SetBounds(20,385,195,22)
+$form.Controls.Add($fontCaption)
+
+$fontChoice = New-Object Windows.Forms.ComboBox
+$fontChoice.DropDownStyle = 'DropDownList'
+$fontChoice.SetBounds(20,409,195,28)
+[void]$fontChoice.Items.AddRange([object[]]@('Pequena · 9 pt','Média · 10,8 pt','Grande · 12 pt'))
+$form.Controls.Add($fontChoice)
+
+$colorCaption = New-Object Windows.Forms.Label
+$colorCaption.Text = 'Cor do texto na barra'
+$colorCaption.SetBounds(230,385,195,22)
+$form.Controls.Add($colorCaption)
+
+$colorChoice = New-Object Windows.Forms.ComboBox
+$colorChoice.DropDownStyle = 'DropDownList'
+$colorChoice.SetBounds(230,409,195,28)
+[void]$colorChoice.Items.AddRange([object[]]$colorNames)
+$form.Controls.Add($colorChoice)
+
+$customColorButton = Button 'Escolher outra cor…' 230 445 195
+$appearanceMessage = New-Object Windows.Forms.Label
+$appearanceMessage.Text = 'Alterações salvas automaticamente.'
+$appearanceMessage.ForeColor = [Drawing.Color]::FromArgb(101,116,137)
+$appearanceMessage.SetBounds(20,448,205,32)
+$appearanceMessage.Font = New-Object Drawing.Font('Segoe UI',9)
+$form.Controls.Add($appearanceMessage)
+
+function Update-TaskbarLayout {
+    $gap = 10
+    $wCodex = $segCodex.MeasurePreferredWidth()
+    $wGoogle = $segGoogle.MeasurePreferredWidth()
+    $segCodex.SetBounds(0, 0, $wCodex, 36)
+    $segGoogle.SetBounds($wCodex + $gap, 0, $wGoogle, 36)
+    $taskbarText.SeparatorX = $wCodex + [int]($gap / 2)
+    $taskbarText.Width = $wCodex + $gap + $wGoogle
+    [void]$taskbarText.PositionOnTaskbar()
+    $taskbarText.Invalidate()
+    $segCodex.Invalidate()
+    $segGoogle.Invalidate()
+}
+
+function Apply-Appearance {
+    if ($fontChoice.SelectedIndex -lt 0 -or $colorChoice.SelectedIndex -lt 0) { return }
+    $size = [single]$fontSizes[$fontChoice.SelectedIndex]
+    $hex = if ($colorChoice.SelectedIndex -eq 9) { $script:customColor } else { $colorValues[$colorChoice.SelectedIndex] }
+    $color = [Drawing.ColorTranslator]::FromHtml($hex)
+    $newFont = $fontOptions[$fontChoice.SelectedIndex]
+
+    $taskbarText.Font = $newFont
+    $segCodex.Font = $newFont; $segGoogle.Font = $newFont
+    $taskbarText.ForeColor = $color
+    $segCodex.ForeColor = $color; $segGoogle.ForeColor = $color
+
+    $panelShort.Label.ForeColor = $form.ForeColor; $panelWeekly.Label.ForeColor = $form.ForeColor
+    Update-TaskbarLayout
+    if (-not $script:appearanceLoading) {
+        try {
+            $parent = Split-Path $appearanceFile
+            [void][IO.Directory]::CreateDirectory($parent)
+            $value = @{size=$fontChoice.SelectedIndex;color=$colorChoice.SelectedIndex;custom_color=$script:customColor} | ConvertTo-Json -Compress
+            $temporary = $appearanceFile + '.tmp'
+            [IO.File]::WriteAllText($temporary,$value,(New-Object Text.UTF8Encoding($false)))
+            if ([IO.File]::Exists($appearanceFile)) { [IO.File]::Replace($temporary,$appearanceFile,[NullString]::Value) } else { [IO.File]::Move($temporary,$appearanceFile) }
+            $appearanceMessage.Text = 'Alterações salvas automaticamente.'
+        } catch { $appearanceMessage.Text = 'Aplicado; não foi possível salvar.' }
+    }
+}
+$fontChoice.Add_SelectedIndexChanged({ Apply-Appearance })
+$colorChoice.Add_SelectedIndexChanged({ Apply-Appearance })
+$customColorButton.Add_Click({
+    $dialog = New-Object Windows.Forms.ColorDialog
+    $dialog.FullOpen = $true
+    $dialog.Color = $taskbarText.ForeColor
+    if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) {
+        $script:customColor = '#{0:X2}{1:X2}{2:X2}' -f $dialog.Color.R,$dialog.Color.G,$dialog.Color.B
+        $colorChoice.SelectedIndex = 9
+        Apply-Appearance
+    }
+    $dialog.Dispose()
+})
+
+$savedAppearance = $null
+try { $savedAppearance = [IO.File]::ReadAllText($appearanceFile) | ConvertFrom-Json } catch { }
+if ($savedAppearance -and $savedAppearance.custom_color -match '^#[0-9a-fA-F]{6}$') { $script:customColor = $savedAppearance.custom_color }
+$fontChoice.SelectedIndex = if ($savedAppearance -and $savedAppearance.size -in @(0,1,2)) { [int]$savedAppearance.size } else { 0 }
+$colorChoice.SelectedIndex = if ($savedAppearance -and $savedAppearance.color -in @(0,1,2,3,4,5,6,7,8,9)) { [int]$savedAppearance.color } else { 0 }
+Apply-Appearance
+$script:appearanceLoading = $false
+
+function Sync-Taskbar {
+    $iconIdx = if ($script:activeTab -eq 'google') { 1 } else { 0 }
+    $form.Icon = $script:aiWindowIcons[$iconIdx]
+    $segCodex.AccessibleName = 'ChatGPT / Codex: ' + $segCodex.SegmentText
+    $segGoogle.AccessibleName = 'Gemini: ' + $segGoogle.SegmentText
+    $taskbarTip.SetToolTip($segGoogle, 'Gemini: ' + $segGoogle.SegmentText + ' · Clique para abrir detalhes')
+    Update-TaskbarLayout
+}
+
+function Select-Tab([string]$tab) {
+    $script:activeTab = if ($tab -eq 'google') { 'google' } else { 'codex' }
+    $tabCodex.IsActive = ($script:activeTab -eq 'codex')
+    $tabGoogle.IsActive = ($script:activeTab -eq 'google')
+    $tabCodex.Invalidate(); $tabGoogle.Invalidate()
+    Update-PanelView
+    Sync-Taskbar
+}
+
+$tabCodex.Add_Click({ Select-Tab 'codex' })
+$tabGoogle.Add_Click({ Select-Tab 'google' })
+
+$segCodex.Add_Click({ Show-Panel 'codex' })
+$segGoogle.Add_Click({ Show-Panel 'google' })
+
+$taskbarTip = New-Object Windows.Forms.ToolTip
+$positionTimer = New-Object Windows.Forms.Timer
+$positionTimer.Interval = 250
+$positionTimer.Add_Tick({ [void]$taskbarText.PositionOnTaskbar() })
+
+function Show-Panel([string]$TargetTab) {
+    if ($TargetTab) { Select-Tab $TargetTab }
+    $anchor = if ($taskbarText.Visible) { $taskbarText.Bounds } else { New-Object Drawing.Rectangle([Windows.Forms.Cursor]::Position.X, [Windows.Forms.Cursor]::Position.Y, 0, 0) }
+    $area = [Windows.Forms.Screen]::FromPoint((New-Object Drawing.Point(($anchor.Left + [int]($anchor.Width / 2)), $anchor.Top))).WorkingArea
+    $x = $anchor.Left + [int](($anchor.Width - $form.Width) / 2)
+    $x = [Math]::Max($area.Left + 12, [Math]::Min($x, $area.Right - $form.Width - 12))
+    $y = $area.Bottom - $form.Height - 12
+    $form.Location = New-Object Drawing.Point($x, $y)
+    $form.Show(); $form.Activate()
+}
+
+function Read-GoogleData {
+    $result = @{ Summary = 'Cota indisponível'; Lines = @(); UpdatedAt = ''; ShortPct = $null; WeeklyPct = $null; ShortReset = ''; WeeklyReset = '' }
+    $path = $script:googleQuotaPath
+    try {
+        if (-not [IO.File]::Exists($path)) { return $result }
+        $snapshot = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+        $captured = [datetimeoffset]$snapshot.capturedAt
+        $now = [datetimeoffset]::UtcNow
+        if ($captured -gt $now.AddMinutes(2)) { return $result }
+        $stale = $false
+        $result.UpdatedAt = $captured.ToLocalTime().ToString('dd/MM/yyyy HH:mm:ss')
+        $limits = @(
+            foreach ($bucket in $snapshot.buckets) {
+                $window = switch -Regex ($bucket.id) {
+                    '^gemini-5h$' { '5h'; break }
+                    '^gemini-weekly$' { 'Semana'; break }
+                    '(hour|5h)' { '5h'; break }
+                    '(week|7d)' { $bucket.id; break }
+                    default { $bucket.id }
+                }
+                $reset = $null
+                $renewed = $false
+                if ($bucket.reset) {
+                    try { $reset = [datetimeoffset]$bucket.reset } catch { continue }
+                    if ($reset.Year -gt 1971 -and $reset -le $now) { $renewed = $true }
+                }
+                $frac = if ($renewed) { 1.0 } else { $bucket.fraction }
+                $exhausted = (-not $renewed) -and ($frac -eq 0 -or $bucket.amount -eq 0)
+                if ($stale -and !($exhausted -and $reset -and $reset.Year -gt 1971)) { continue }
+                $balance = if ($renewed) { '100,0% disponível (renovada)' }
+                    elseif ($exhausted) { 'Esgotada' }
+                    elseif ($null -ne $frac) {
+                        if ($frac -lt 0.001) { '<0,1% disponível' }
+                        else { '{0:0.0}% disponível' -f (100 * $frac) }
+                    } else { '{0:N0} restantes' -f $bucket.amount }
+                $resetText = if ($renewed) { 'Renovada (abra o agy CLI para nova leitura)' }
+                    elseif ($reset -and $reset.Year -gt 1971) { $reset.ToLocalTime().ToString('dd/MM HH:mm') } else { '' }
+                $line = $window + ': ' + $balance
+                if ($resetText -and -not $renewed) { $line += ' · Renova ' + $resetText }
+                [pscustomobject]@{ Id = $bucket.id; Line = $line; Exhausted = $exhausted; Fraction = $frac; ResetText = $resetText }
+            }
+        )
+        if ($limits.Count -gt 0) {
+            $result.Lines = @($limits | ForEach-Object { $_.Line })
+            if ($result.UpdatedAt) { $result.Lines += ''; $result.Lines += ('Atualizado: ' + $result.UpdatedAt) }
+            $bShort = $limits | Where-Object { $_.Id -eq 'gemini-5h' } | Select-Object -First 1
+            if (-not $bShort) { $bShort = $limits | Where-Object { $_.Id -match '(hour|5h)' } | Select-Object -First 1 }
+            $bWeek = $limits | Where-Object { $_.Id -eq 'gemini-weekly' } | Select-Object -First 1
+            if (-not $bWeek) { $bWeek = $limits | Where-Object { $_.Id -match '(week|7d)' } | Select-Object -First 1 }
+            if ($bShort -and $null -ne $bShort.Fraction) { $result.ShortPct = 100 * $bShort.Fraction; $result.ShortReset = $bShort.ResetText }
+            if ($bWeek -and $null -ne $bWeek.Fraction) { $result.WeeklyPct = 100 * $bWeek.Fraction; $result.WeeklyReset = $bWeek.ResetText }
+            if ($null -ne $result.ShortPct -and $null -ne $result.WeeklyPct) {
+                $result.Summary = ('5H {0:0}% | 7D {1:0}%' -f $result.ShortPct, $result.WeeklyPct)
+            } elseif (@($limits | Where-Object Exhausted).Count -gt 0) {
+                $result.Summary = 'Cota esgotada'
+            } else {
+                $lowest = $limits | Where-Object { $null -ne $_.Fraction } | Sort-Object Fraction | Select-Object -First 1
+                $result.Summary = if (!$lowest) { 'Cota disponível' }
+                    elseif ($lowest.Fraction -lt 0.001) { 'Cota <0,1%' }
+                    else { 'Cota {0:0.0}%' -f (100 * $lowest.Fraction) }
+            }
+        }
+    } catch { }
+    return $result
+}
+
+function Start-GoogleRefresh([bool]$force = $false) {
+    if ($script:googleJob) { return }
+    $script:googleLastRefresh = [datetime]::Now
+    $script:statusGoogle = Read-GoogleData
+    $segGoogle.SegmentText = $script:statusGoogle.Summary
+    if ($script:activeTab -eq 'google') { Update-PanelView }
+    Sync-Taskbar
+
+    if ($SmokeTest) { return }
+    $agyPath = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
+    if (-not [IO.File]::Exists($agyPath)) {
+        $cmd = Get-Command agy -ErrorAction SilentlyContinue
+        if ($cmd) { $agyPath = $cmd.Source } else { return }
+    }
+    try {
+        $script:googleFileTimeBefore = if ([IO.File]::Exists($script:googleQuotaPath)) { [IO.File]::GetLastWriteTimeUtc($script:googleQuotaPath) } else { [datetime]::MinValue }
+        # The Antigravity updater can open Windows Terminal from this background refresh.
+        $previousAutoUpdateSetting = [Environment]::GetEnvironmentVariable('AGY_CLI_DISABLE_AUTO_UPDATE', 'Process')
+        try {
+            [Environment]::SetEnvironmentVariable('AGY_CLI_DISABLE_AUTO_UPDATE', 'true', 'Process')
+            $script:googleJob = [HeadlessPty]::Start($agyPath)
+        } finally {
+            [Environment]::SetEnvironmentVariable('AGY_CLI_DISABLE_AUTO_UPDATE', $previousAutoUpdateSetting, 'Process')
+        }
+        $script:googleDeadline = [datetime]::Now.AddSeconds(20)
+    } catch {
+        $script:googleJob = $null
+    }
+}
+
+
+function Update-PanelView {
+    if ($script:activeTab -eq 'codex') {
+        $title.Text = 'CODEX · USO DA CONTA'
+        $login.Visible = $true; $logout.Visible = $true
+        $s = $script:status
+        if (-not $s) {
+            $panelShort.Label.Text = '5h · —'
+            $panelShort.Bar.Percent = -1; $panelShort.Bar.Invalidate()
+            $shortReset.Text = 'Aguardando dados...'
+            $panelWeekly.Label.Text = 'Semana · —'
+            $panelWeekly.Bar.Percent = -1; $panelWeekly.Bar.Invalidate()
+            $weeklyReset.Text = 'Aguardando dados...'
+            $details.Text = 'Consultando conta Codex...'
+            return
+        }
+        $quotas = @($s.quotas | Where-Object { $_ })
+        $codexQuotas = @($quotas | Where-Object { $_.bucket_id -eq 'codex' })
+        if ($codexQuotas.Count -gt 0) { $quotas = $codexQuotas }
+        $short = $quotas | Where-Object { $_.slot -eq 'primary' -and $_.window_minutes -ne 10080 } | Select-Object -First 1
+        $weekly = $quotas | Where-Object { $_.window_minutes -eq 10080 } | Select-Object -First 1
+        $shortName = if ($short.window_minutes) { '{0:g}h' -f ($short.window_minutes/60) } else { '5h' }
+        $panelShort.Name = $shortName
+        Update-LimitRow $panelShort $short
+        Update-LimitRow $panelWeekly $weekly
+        $shortReset.Text = if ($short) { 'Renova: ' + $short.resets } else { 'Limite de uso indisponível' }
+        $weeklyReset.Text = if ($weekly) { 'Renova: ' + $weekly.resets } else { 'Limite semanal indisponível' }
+        $lines = New-Object 'Collections.Generic.List[string]'
+        if ($s.configured) {
+            $lines.Add('Plano: ' + $s.plan)
+            $lines.Add('')
+            foreach ($q in $s.quotas) {
+                $remaining = if ($null -eq $q.remaining) { 'Indisponível' } else { '{0:0}% restante' -f $q.remaining }
+                $lines.Add($q.title + ': ' + $remaining)
+                $lines.Add('Renova: ' + $q.resets)
+                $lines.Add('')
+            }
+            $lines.Add('Tokens acumulados: ' + $s.lifetime_tokens)
+            $lines.Add('Último dia (' + $s.daily_date + '): ' + $s.daily_tokens)
+            $lines.Add('')
+            $lines.Add('Atualizado: ' + $s.sampled_at)
+        } else {
+            $lines.Add('Credenciais não configuradas. Clique em Entrar com ChatGPT.')
+        }
+        foreach ($message in $s.errors) { $lines.Add($message) }
+        $details.Text = $lines -join "`r`n"
+        $login.Enabled = -not $s.configured
+        $logout.Enabled = [bool]$s.configured
+    } elseif ($script:activeTab -eq 'google') {
+        $title.Text = 'GEMINI · COTA DO ANTIGRAVITY'
+        $login.Visible = $false; $logout.Visible = $false
+        $g = $script:statusGoogle
+        if ($null -ne $g.ShortPct -or $null -ne $g.WeeklyPct) {
+            $panelShort.Label.Text = if ($null -ne $g.ShortPct) { '5 horas · {0:0.0}% disponível' -f $g.ShortPct } else { '5 horas · —' }
+            $panelShort.Bar.Percent = if ($null -ne $g.ShortPct) { [double]$g.ShortPct } else { -1 }
+            $panelShort.Bar.Invalidate()
+            $shortReset.Text = if ($g.ShortReset) { 'Renova em ' + $g.ShortReset } else { 'Limite de 5 horas' }
+            $panelWeekly.Label.Text = if ($null -ne $g.WeeklyPct) { 'Semanal · {0:0.0}% disponível' -f $g.WeeklyPct } else { 'Semanal · —' }
+            $panelWeekly.Bar.Percent = if ($null -ne $g.WeeklyPct) { [double]$g.WeeklyPct } else { -1 }
+            $panelWeekly.Bar.Invalidate()
+            $weeklyReset.Text = if ($g.WeeklyReset) { 'Renova em ' + $g.WeeklyReset } else { 'Limite semanal' }
+        } else {
+            $panelShort.Label.Text = $g.Summary
+            $panelShort.Bar.Percent = -1; $panelShort.Bar.Invalidate()
+            $shortReset.Text = 'Limites do Gemini no Antigravity CLI'
+            $panelWeekly.Label.Text = if ($g.Lines.Count) { 'Detalhes da cota' } else { 'Atualizando automaticamente...' }
+            $panelWeekly.Bar.Percent = -1; $panelWeekly.Bar.Invalidate()
+            $weeklyReset.Text = ''
+        }
+        $details.Text = if ($g.Lines.Count) { $g.Lines -join "`r`n" }
+            else { 'Aguardando atualização automática da cota do Gemini...' }
+    }
+}
+
+function Start-Read($action) {
+    if ($script:job) { return }
+    $refresh.Enabled = $false
+    $details.Text = if ($action -eq 'login') { 'Conclua o login no navegador. A sessão pertence somente a este widget.' } else { 'Atualizando...' }
+
+    # Refresh Google / Gemini quota locally
+    $script:statusGoogle = Read-GoogleData
+    $segGoogle.SegmentText = $script:statusGoogle.Summary
+    if ($script:activeTab -eq 'google') { Update-PanelView }
+    Sync-Taskbar
+
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $node
+    $info.Arguments = '"' + $backend + '" ' + $action
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $script:job = New-Object Diagnostics.Process
+    $script:job.StartInfo = $info
+    [void]$script:job.Start()
+    $script:output = $script:job.StandardOutput.ReadToEndAsync()
+    $script:stderr = $script:job.StandardError.ReadToEndAsync()
+    $script:deadline = [datetime]::Now.AddSeconds($(if ($action -eq 'login') { 230 } else { 65 }))
+}
+
+function Render-Status($s) {
+    $script:status = $s
+    $quotas = @($s.quotas | Where-Object { $_ })
+    $codexQuotas = @($quotas | Where-Object { $_.bucket_id -eq 'codex' })
+    if ($codexQuotas.Count -gt 0) { $quotas = $codexQuotas }
+    $short = $quotas | Where-Object { $_.slot -eq 'primary' -and $_.window_minutes -ne 10080 } | Select-Object -First 1
+    $weekly = $quotas | Where-Object { $_.window_minutes -eq 10080 } | Select-Object -First 1
+    $shortName = if ($short.window_minutes) { '{0:g}h' -f ($short.window_minutes/60) } else { '5h' }
+
+    $shortTip = if ($short -and $null -ne $short.remaining) { '{0:0}%' -f $short.remaining } else { '—' }
+    $weeklyTip = if ($weekly -and $null -ne $weekly.remaining) { '{0:0}%' -f $weekly.remaining } else { '—' }
+
+    $segCodex.SegmentText = ('{0} {1} | 7D {2}' -f $shortName.ToUpperInvariant(), $shortTip, $weeklyTip)
+    $taskbarTip.SetToolTip($segCodex, ('Codex: {0} {1} | 7d {2} disponível' -f $shortName, $shortTip, $weeklyTip))
+    $segCodex.Invalidate()
+
+    $tray.Text = 'Codex: ' + $segCodex.SegmentText
+    $refresh.Enabled = $true
+    Update-PanelView
+    Sync-Taskbar
+}
+
+function Stop-ChildProcess($proc) {
+    if (-not $proc) { return }
+    try {
+        if (-not $proc.HasExited) {
+            $p = New-Object Diagnostics.ProcessStartInfo
+            $p.FileName = "$env:SystemRoot\System32\taskkill.exe"
+            $p.Arguments = "/PID $($proc.Id) /T /F"
+            $p.UseShellExecute = $false
+            $p.CreateNoWindow = $true
+            $tk = [Diagnostics.Process]::Start($p)
+            if ($tk) { [void]$tk.WaitForExit(3000); $tk.Dispose() }
+        }
+    } catch { }
+    finally { try { $proc.Dispose() } catch { } }
+}
+
+$timer = New-Object Windows.Forms.Timer
+$timer.Interval = 250
+$timer.Add_Tick({
+    try {
+        if ($script:job) {
+            if ($script:job.HasExited -and $script:output.IsCompleted) {
+                try { $script:status = $script:output.Result | ConvertFrom-Json } catch { $script:status = [pscustomobject]@{configured=$false; errors=@('Não foi possível atualizar os dados.')} }
+                $script:job.Dispose(); $script:job = $null
+                $script:lastRefresh = [datetime]::Now
+                Render-Status $script:status
+            } elseif ([datetime]::Now -gt $script:deadline) {
+                Stop-ChildProcess $script:job
+                $script:job = $null
+                $script:lastRefresh = [datetime]::Now
+                Render-Status ([pscustomobject]@{configured=$false; errors=@('Tempo limite. Tente novamente.')})
+            }
+        } elseif (([datetime]::Now - $script:lastRefresh).TotalSeconds -ge 15) { Start-Read 'read' }
+
+        if ($script:googleJob) {
+            $updated = [IO.File]::Exists($script:googleQuotaPath) -and ([IO.File]::GetLastWriteTimeUtc($script:googleQuotaPath) -gt $script:googleFileTimeBefore)
+            $exited = ($null -eq $script:googleJob.Proc) -or $script:googleJob.Proc.HasExited
+            if ($updated -or $exited -or ([datetime]::Now -gt $script:googleDeadline)) {
+                try { $script:googleJob.Dispose() } catch { }
+                $script:googleJob = $null
+                $script:googleLastRefresh = [datetime]::Now
+                $script:statusGoogle = Read-GoogleData
+                $segGoogle.SegmentText = $script:statusGoogle.Summary
+                if ($script:activeTab -eq 'google') { Update-PanelView }
+                Sync-Taskbar
+            }
+        } elseif (-not $SmokeTest -and ([datetime]::Now - $script:googleLastRefresh).TotalSeconds -ge 120) {
+            Start-GoogleRefresh $false
+        }
+    } catch { }
+})
+
+$refresh.Add_Click({ Start-Read 'read'; Start-GoogleRefresh $true })
+$login.Add_Click({ Start-Read 'login' })
+$logout.Add_Click({ Start-Read 'logout' })
+$hide.Add_Click({ $form.Hide() })
+$form.Add_FormClosing({ param($sender,$e) if ($e.CloseReason -eq 'UserClosing') { $e.Cancel = $true; $form.Hide() } })
+
+$menu = New-Object Windows.Forms.ContextMenuStrip
+[void]$menu.Items.Add('Abrir painel (ChatGPT / Codex)', $null, { Show-Panel 'codex' })
+[void]$menu.Items.Add('Abrir painel (Gemini)', $null, { Show-Panel 'google' })
+[void]$menu.Items.Add('Atualizar', $null, { Start-Read 'read'; Start-GoogleRefresh $true })
+[void]$menu.Items.Add('Sair', $null, { [Windows.Forms.Application]::Exit() })
+
+$taskbarText.ContextMenuStrip = $menu
+$segCodex.ContextMenuStrip = $menu
+$segGoogle.ContextMenuStrip = $menu
+$tray.ContextMenuStrip = $menu
+
+try {
+    Select-Tab 'codex'
+    [void]$taskbarText.PositionOnTaskbar()
+    $positionTimer.Start()
+    if ($SmokeTest) {
+        $script:appearanceLoading = $true
+        $originalSize = $fontChoice.SelectedIndex; $originalColor = $colorChoice.SelectedIndex
+        foreach ($i in @(0,1,2)) {
+            $fontChoice.SelectedIndex = $i
+            if ([Math]::Abs($segCodex.Font.SizeInPoints-$fontSizes[$i]) -gt 0.01) { throw 'Tamanho de fonte não aplicado.' }
+        }
+        foreach ($i in @(0,1,2,3,4,5,6,7,8)) {
+            $colorChoice.SelectedIndex = $i
+            if ($segCodex.ForeColor.ToArgb() -ne [Drawing.ColorTranslator]::FromHtml($colorValues[$i]).ToArgb()) { throw 'Cor não aplicada.' }
+        }
+        $fontChoice.SelectedIndex = $originalSize; $colorChoice.SelectedIndex = $originalColor
+        $script:appearanceLoading = $false
+
+        $fixture = [pscustomobject]@{configured=$true;plan='plus';errors=@();quotas=@(
+            [pscustomobject]@{bucket_id='codex';slot='primary';window_minutes=300;remaining=86;resets='10/10/2026 às 18:00'},
+            [pscustomobject]@{bucket_id='codex';slot='secondary';window_minutes=10080;remaining=97;resets='14/10/2026 às 12:00'}
+        ); lifetime_tokens='1.234';daily_tokens='123';daily_date='2026-10-07';sampled_at='07/10/2026 às 18:00'}
+
+        Render-Status $fixture
+        Select-Tab 'codex'
+        if ($panelShort.Label.Text -notmatch '86%' -or $panelWeekly.Label.Text -notmatch '97%') { throw 'Percentuais do Codex não exibidos.' }
+        if ($segCodex.SegmentText -ne '5H 86% | 7D 97%') { throw 'Texto do segmento Codex incorreto.' }
+
+        if ($taskbarText.Controls.Count -ne 2) { throw 'Monitor não está segregado em 2 segmentos (ChatGPT e Gemini).' }
+        if ($segCodex.Right -ge $segGoogle.Left) { throw 'Segmentos ChatGPT e Gemini estão sobrepostos.' }
+
+        Select-Tab 'google'
+        if ($title.Text -ne 'GEMINI · COTA DO ANTIGRAVITY') { throw 'Aba Gemini não atualizou o título.' }
+
+        Select-Tab 'codex'
+        if ($topBar.Top -ge $title.Top -or $topBar.Bottom -gt $title.Top) { throw 'Seletor superior sobrepõe o conteúdo.' }
+        Write-Output 'Monitor Multi-IA (ChatGPT/Codex e Gemini segregados, sem Claude) verificado com sucesso!'
+        Write-Output ('Posição barra: ' + $taskbarText.Bounds + '; segmentos: 2; abas superiores: 2')
+    } else {
+        Start-Read 'read'
+        Start-GoogleRefresh $true
+    }
+    $timer.Start()
+    if ($ShowPanel) { Show-Panel 'codex' }
+    if ($SmokeTest) {
+        $smokeTimer = New-Object Windows.Forms.Timer
+        $smokeTimer.Interval = 2500
+        $smokeTimer.Add_Tick({ [Windows.Forms.Application]::Exit() })
+        $smokeTimer.Start()
+    }
+    [Windows.Forms.Application]::Run()
+} finally {
+    $timer.Stop(); $timer.Dispose()
+    $positionTimer.Stop(); $positionTimer.Dispose()
+    Stop-ChildProcess $script:job
+    if ($script:googleJob) { try { $script:googleJob.Dispose() } catch { } }
+    $tray.Visible = $false
+    $tray.Dispose(); $menu.Dispose(); $taskbarTip.Dispose(); $taskbarText.Dispose(); $form.Dispose()
+    foreach ($icon in $script:aiWindowIcons) { $icon.Dispose() }
+    foreach ($font in $fontOptions) { $font.Dispose() }
+    $mutex.ReleaseMutex(); $mutex.Dispose()
+}

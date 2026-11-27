@@ -1,0 +1,23 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Id": "local.gemini.tokenmonitor",
+        "Name": "Monitor de tokens (Codex + Antigravity + Claude)",
+        "Description": "Tokens e limites de Codex, Google Antigravity e Claude no mesmo widget",
+        "Icon": "openai",
+        "Category": "System Information",
+        "Version": "3.1.0",
+        "License": "MIT",
+        "Authors": [
+            {
+                "Name": "Usuário"
+            }
+        ]
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-FormFactors": [
+        "horizontal",
+        "vertical",
+        "planar"
+    ]
+}

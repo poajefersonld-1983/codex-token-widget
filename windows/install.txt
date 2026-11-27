@@ -9,13 +9,19 @@ New-Item -ItemType Directory -Path $profile -Force | Out-Null
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 & "$env:SystemRoot\System32\icacls.exe" $profile /inheritance:r /grant:r "*${sid}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Não foi possível proteger a pasta do widget.' }
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'monitor.ps1'), (Join-Path $PSScriptRoot 'backend.cjs') -Destination $destination -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'monitor.txt'), (Join-Path $PSScriptRoot 'backend.txt'), (Join-Path $PSScriptRoot 'google-quota-hook.txt') -Destination $destination -Force
+$assets = Join-Path $destination 'assets'
+New-Item -ItemType Directory -Path $assets -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'assets\codex.png'), (Join-Path $PSScriptRoot 'assets\google.png') -Destination $assets -Force
+$monitorPath = (Join-Path $destination 'monitor.txt').Replace("'", "''")
+$launchCommand = '& ([Management.Automation.Language.Parser]::ParseFile(''{0}'',[ref]$null,[ref]$null).GetScriptBlock())' -f $monitorPath
+$encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($launchCommand))
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Codex Token Monitor.lnk'))
 $shortcut.TargetPath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-$shortcut.Arguments = '-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $destination 'monitor.ps1') + '"'
+$shortcut.Arguments = '-NoProfile -STA -WindowStyle Hidden -EncodedCommand ' + $encodedCommand
 $shortcut.WorkingDirectory = $destination
-$shortcut.Description = 'Monitor de limites do Codex na bandeja do Windows'
+$shortcut.Description = 'Monitor de limites do Codex e do Gemini na barra de tarefas'
 $shortcut.Save()
 if (-not $NoLaunch) { Start-Process -FilePath $shortcut.TargetPath -ArgumentList $shortcut.Arguments -WindowStyle Hidden }
 Write-Output ('Instalado em ' + $destination)

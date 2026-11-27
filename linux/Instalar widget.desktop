@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Instalar monitor de tokens
+Comment=Instala o monitor unificado de tokens (Codex, Antigravity e Claude) no KDE Plasma 6
+Exec=/usr/bin/bash -c "exec /usr/bin/bash \"\$(dirname -- \"\$1\")/instalar.txt\"" widget-install %k
+Icon=system-software-install
+Terminal=true
+Categories=System;
+StartupNotify=false

@@ -1,0 +1,106 @@
+"""Read the signed-in Antigravity desktop session's local quota summary."""
+
+from datetime import datetime
+from http.client import HTTPConnection, HTTPException
+import json
+import os
+from pathlib import Path
+import time
+
+
+REFRESH_INTERVAL = 60
+QUOTA_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+WINDOW_LABELS = {"weekly": "Semanal", "5h": "5 horas"}
+
+
+def read_quota(daemon_dir):
+    try:
+        records = sorted(daemon_dir.glob("hub_*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+    except OSError:
+        return [], "Sessão do Antigravity indisponível."
+
+    for record in records:
+        try:
+            mode = record.stat()
+            if mode.st_uid != os.getuid() or mode.st_mode & 0o077:
+                continue
+            daemon = json.loads(record.read_text(encoding="utf-8"))
+            pid, port, token = daemon["pid"], daemon["httpPort"], daemon["csrfToken"]
+            if type(pid) is not int or pid <= 0 or type(port) is not int or not 0 < port < 65536:
+                continue
+            process = Path("/proc") / str(pid)
+            if process.stat().st_uid != os.getuid() or (process / "exe").resolve(strict=True).name != "language_server":
+                continue
+            if record.name != f"hub_{port}.json" or not isinstance(token, str) or not token:
+                continue
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+
+        connection = HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            connection.request("POST", QUOTA_PATH, b"{}", {
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "X-Codeium-Csrf-Token": token,
+            })
+            response = connection.getresponse()
+            if response.status == 200:
+                groups = parse_quota(json.loads(response.read(256 * 1024)))
+                if groups:
+                    return groups, ""
+        except (OSError, HTTPException, ValueError):
+            pass
+        finally:
+            connection.close()
+
+    return [], "Cota indisponível. Abra o Antigravity e entre na sua conta."
+
+
+def parse_quota(payload):
+    summary = payload.get("response") if isinstance(payload, dict) else None
+    groups = summary.get("groups") if isinstance(summary, dict) else None
+    if not isinstance(groups, list):
+        return []
+
+    result = []
+    for group in groups:
+        if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+            continue
+        name = group.get("displayName")
+        if not isinstance(name, str) or not name:
+            continue
+        quotas = []
+        is_gemini = False
+        for bucket in group["buckets"]:
+            if not isinstance(bucket, dict):
+                continue
+            bucket_id = bucket.get("bucketId")
+            is_gemini |= bucket_id in ("gemini-weekly", "gemini-5h")
+            window = bucket.get("window")
+            fraction = bucket.get("remainingFraction")
+            if not isinstance(window, str) or not window:
+                continue
+            remaining = fraction * 100 if type(fraction) in (int, float) and 0 <= fraction <= 1 else None
+            reset = bucket.get("resetTime")
+            try:
+                reset = datetime.fromisoformat(reset)
+                reset = reset.astimezone().strftime("%d/%m/%Y às %H:%M") if reset.tzinfo else ""
+            except (TypeError, ValueError, OverflowError, OSError):
+                reset = ""
+            quotas.append({
+                "window": window,
+                "title": WINDOW_LABELS.get(window, bucket.get("displayName") or window),
+                "remaining": remaining,
+                "reset": reset,
+            })
+        if quotas:
+            result.append({"name": name, "gemini": is_gemini, "quotas": quotas})
+    return result
+
+
+def quota_snapshot(daemon_dir, previous=None, force=False):
+    if previous and not force and 0 <= time.time() - previous["checked_at"] < REFRESH_INTERVAL:
+        return previous
+
+    groups, error = read_quota(daemon_dir)
+    return {"groups": groups, "error": error, "checked_at": time.time()}

@@ -1,22 +1,9 @@
-# Codex Token Monitor
+# Monitores de tokens
 
-Monitor de uso e limites do Codex para KDE Plasma (Linux/Fedora) e Windows 11.
+- Windows 11 com indicadores do Codex e do Gemini na barra de tarefas. [Instalação para Windows](windows/README.md)
+- KDE Plasma 6 com um widget de três abas, Codex, Antigravity e Claude. [Instalação para Linux](linux/README.md)
 
-No Windows, mostra `5H 82% | 7D 97%` sobre a barra de tarefas, à esquerda dos ícones do sistema, com atualização a cada 15 segundos, fonte suavizada, três tamanhos e seleção de cores. O login pertence somente ao widget e usa o cofre de credenciais do Windows.
-
-## Windows 11
-
-Requisitos: Node.js e Codex CLI (`npm install -g @openai/codex`). Baixe o código em **Code → Download ZIP**, extraia e, na pasta `windows`, execute:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-Clique no texto para abrir o painel e use **Entrar com ChatGPT**. Cada usuário precisa fazer seu próprio login. [Instruções completas, privacidade e limitações da versão Windows](windows/README.md).
-
-A instalação não altera idioma, teclado nem ícones de outros aplicativos. O perfil privado fica em `%LOCALAPPDATA%\CodexTokenMonitor\profile`, fora desta árvore pública; não compartilhe nem versione essa pasta.
-
-## Linux / Fedora KDE
+## Widget independente do Codex para KDE Plasma
 
 **Este projeto não inclui credenciais, contas ou tokens do autor. Cada usuário deve configurar suas próprias credenciais.**
 
